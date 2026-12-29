@@ -11,8 +11,38 @@ from unfold import _, sevenzip
 
 
 def message(parent, text, secondary=None):
-    dialog = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.ERROR,
-                               buttons=Gtk.ButtonsType.CLOSE, text=text, secondary_text=secondary)
+    is_long = secondary is not None and (len(secondary) > 400 or secondary.count("\n") > 5)
+    dialog = Gtk.MessageDialog(
+        transient_for=parent,
+        modal=True,
+        message_type=Gtk.MessageType.ERROR,
+        buttons=Gtk.ButtonsType.CLOSE,
+        text=text,
+        secondary_text=None if is_long else secondary,
+    )
+    if is_long:
+        text_view = Gtk.TextView(
+            editable=False,
+            cursor_visible=False,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            left_margin=8,
+            right_margin=8,
+            top_margin=6,
+            bottom_margin=6,
+        )
+        text_view.get_buffer().set_text(secondary)
+        scrolled = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN)
+        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_min_content_width(480)
+        scrolled.set_max_content_width(640)
+        scrolled.set_min_content_height(160)
+        scrolled.set_max_content_height(320)
+        scrolled.set_propagate_natural_width(True)
+        scrolled.set_propagate_natural_height(True)
+        scrolled.add(text_view)
+        dialog.get_message_area().add(scrolled)
+        dialog.set_resizable(True)
+        scrolled.show_all()
     dialog.run()
     dialog.destroy()
 
