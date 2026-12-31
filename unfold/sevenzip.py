@@ -348,12 +348,11 @@ class Archive:
         """Returns the entries that are selected, or inside a selected folder. None selects everything."""
         if selection is None:
             return list(self.entries.values())
-        covered = []
-        for path, entry in self.entries.items():
-            parts = path.split("/")
-            if any("/".join(parts[:i + 1]) in selection for i in range(len(parts))):
-                covered.append(entry)
-        return covered
+        selected = selection if isinstance(selection, set) else set(selection)
+        if not selected:
+            return []
+        prefixes = tuple(path + "/" for path in selected)
+        return [entry for path, entry in self.entries.items() if path in selected or path.startswith(prefixes)]
 
     def needs_password(self, selection):
         """Whether an encrypted file is selected and the password is not known yet. None selects everything."""

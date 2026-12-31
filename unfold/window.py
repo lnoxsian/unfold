@@ -1,6 +1,7 @@
 import os
 import shutil
 import tempfile
+import time
 from gettext import ngettext
 
 import gi
@@ -8,16 +9,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
-try:
-    gi.require_version("GdkX11", "3.0")
-    from gi.repository import GdkX11
-    from Xlib import X, display as xlib_display
-except (ImportError, ValueError):
-    GdkX11 = None
-    X = None
-    xlib_display = None
-
-from unfold import _, sevenzip
+from unfold import _, dnd, sevenzip
 from unfold.config import DATA_DIR
 from unfold.dialogs import (ask_conflicts, create_archive_task, extract_task, get_icon, message,
                             open_archive_task, unlock)
@@ -69,7 +61,6 @@ ARCHIVE_TYPES = [
 ]
 
 NAME, PATH, IS_DIR, SIZE, MODIFIED, TYPE = 1, 2, 3, 4, 5, 6
-TARGET_XDS, TARGET_URI_LIST = 0, 1
 
 
 # File types (this lets us sort files by generic type)
@@ -122,11 +113,17 @@ class UnfoldWindow(Gtk.ApplicationWindow):
         self.folder = ""
         self.closing = False
         self.temp_dirs = []
-        target = Gtk.TargetEntry.new("XdndDirectSave0", 0, TARGET_XDS) if self.supports_xds() \
-            else Gtk.TargetEntry.new("text/uri-list", 0, TARGET_URI_LIST)
-        self.drag_targets = Gtk.TargetList.new([target])
+        self.xds = dnd.XdsHelper(self.get_display())
+        self.ark_dnd = dnd.ArkDndService(self.on_ark_drop)
+        self.ark_dnd.register()
+        self.drag_targets = dnd.build_drag_targets(self.xds.supported, self.ark_dnd.active)
         self.drag_origin = None
         self.drag_pending_unselect = None
+        self.drag_paths = None
+        self.drag_folder = ""
+        self.pending_ark_drag = None
+        self.drag_ark_queried = False
+        self.uri_drag_cache = {}
         self.drag_uris = None
         self.drag_dispatched = False
         self.drag_extracting = False
@@ -358,6 +355,8 @@ class UnfoldWindow(Gtk.ApplicationWindow):
     def set_archive(self, archive):
         if self.archive:
             self.archive.close()
+        self.pending_ark_drag = None
+        self.uri_drag_cache.clear()
         self.archive = archive
         self.header.set_title(os.path.basename(archive.path))
         self.header.set_subtitle(os.path.dirname(archive.path))
@@ -368,6 +367,10 @@ class UnfoldWindow(Gtk.ApplicationWindow):
 
     def on_destroy(self, _window):
         self.closing = True
+        self.pending_ark_drag = None
+        self.uri_drag_cache.clear()
+        self.ark_dnd.unregister()
+        self.xds.close()
         if self.drag_loop and self.drag_loop.is_running():
             self.drag_loop.quit()
         for waiter in self.drag_waiters:
@@ -491,70 +494,67 @@ class UnfoldWindow(Gtk.ApplicationWindow):
         return False
 
     def supports_xds(self):
-        return GdkX11 is not None and xlib_display is not None and isinstance(self.get_display(), GdkX11.X11Display)
-
-    def _with_x11_window(self, gdk_window, callback):
-        if not gdk_window or not self.supports_xds():
-            return None
-        dpy = xlib_display.Display()
-        try:
-            win = dpy.create_resource_object("window", GdkX11.X11Window.get_xid(gdk_window))
-            prop = dpy.intern_atom("XdndDirectSave0")
-            mime = dpy.intern_atom("text/plain")
-            result = callback(win, prop, mime)
-            dpy.sync()
-            return result
-        except Exception:
-            return None
-        finally:
-            dpy.close()
-
-    def set_xds_filename(self, gdk_window, name):
-        self._with_x11_window(gdk_window, lambda win, prop, mime: win.change_property(prop, mime, 8, name.encode("utf-8")))
-
-    def get_xds_destination(self, gdk_window):
-        def read(win, prop, _mime):
-            data = win.get_full_property(prop, X.AnyPropertyType)
-            return bytes(data.value).decode("utf-8", errors="replace").rstrip("\x00") if data else None
-
-        uri = self._with_x11_window(gdk_window, read)
-        if not uri:
-            return None
-        path = Gio.File.new_for_uri(uri).get_path()
-        return os.path.dirname(path) if path else None
+        return self.xds.supported
 
     def on_drag_begin(self, _view, context):
         self.drag_uris = None
         self.drag_dispatched = False
         self.drag_extracting = False
+        self.drag_ark_queried = False
+        paths = self.get_selected_paths()
+        self.drag_paths = paths
+        self.drag_folder = self.folder
+        self.pending_ark_drag = (self.archive, paths, self.folder) if (self.archive and paths) else None
+        dnd.dnd_log("drag_begin", count=len(paths), folder=self.folder,
+                    xds=self.xds.supported, ark=self.ark_dnd.active)
         model, tree_paths = self.selection.get_selected_rows()
         if len(tree_paths) == 1:
             gicon = model[tree_paths[0]][0]
         else:
             gicon = Gio.ThemedIcon.new_from_names(["document-multiple", "text-x-generic"])
         Gtk.drag_set_icon_gicon(context, gicon, 0, 0)
-        if self.supports_xds():
-            paths = self.get_selected_paths()
-            if paths:
-                self.set_xds_filename(context.get_source_window(), os.path.basename(sorted(paths)[0]))
+        if self.xds.supported and paths:
+            self.xds.set_filename(context.get_source_window(), os.path.basename(sorted(paths)[0]))
 
     def on_drag_data_get(self, _view, context, selection_data, info, _time):
-        paths = self.get_selected_paths()
+        paths = self.drag_paths if self.drag_paths is not None else self.get_selected_paths()
+        folder = self.drag_folder if self.drag_paths is not None else self.folder
         if not paths or self.archive is None:
             return
-        if info == TARGET_XDS:
+        if info == dnd.TARGET_ARK_SERVICE:
+            if self.ark_dnd.active:
+                self.drag_ark_queried = True
+                dnd.dnd_log("data_get", target="ark_service")
+                selection_data.set(selection_data.get_target(), 8, self.ark_dnd.service_name.encode("utf-8"))
+            return
+        if info == dnd.TARGET_ARK_PATH:
+            if self.ark_dnd.active:
+                self.drag_ark_queried = True
+                dnd.dnd_log("data_get", target="ark_path")
+                selection_data.set(selection_data.get_target(), 8, self.ark_dnd.object_path.encode("utf-8"))
+            return
+        if info == dnd.TARGET_XDS:
             if self.drag_dispatched:
                 selection_data.set(selection_data.get_target(), 8, b"S")
                 return
-            dest_dir = self.get_xds_destination(context.get_source_window())
+            dest_dir = self.xds.get_destination_dir(context.get_source_window())
+            dnd.dnd_log("data_get", target="xds", dest_dir=dest_dir)
             if not dest_dir or not os.path.isdir(dest_dir):
                 selection_data.set(selection_data.get_target(), 8, b"E")
                 return
             self.drag_dispatched = True
+            self.pending_ark_drag = None
             selection_data.set(selection_data.get_target(), 8, b"S")
-            GLib.idle_add(self.extract_for_drop, dest_dir, paths)
+            GLib.idle_add(self.extract_for_drop, dest_dir, paths, folder, self.archive)
             return
 
+        if self.drag_dispatched:
+            dnd.dnd_log("data_get", target="uri_list", skipped="dispatched")
+            return
+        if self.drag_ark_queried and self.pending_ark_drag is not None:
+            dnd.dnd_log("data_get", target="uri_list", skipped="ark_queried")
+            return
+        dnd.dnd_log("data_get", target="uri_list", cached=self.drag_uris is not None)
         if self.drag_uris is None:
             if self.drag_extracting:
                 # Nemo probes text/uri-list on motion events; wait on the active extraction instead of re-entering.
@@ -576,48 +576,53 @@ class UnfoldWindow(Gtk.ApplicationWindow):
         if self.drag_uris:
             selection_data.set_uris(self.drag_uris)
 
+    def on_ark_drop(self, dest_dir):
+        """Handles org.kde.ark.DndExtract.extractSelectedFilesTo callbacks outside the drag grab."""
+        if self.closing or self.drag_dispatched or not self.pending_ark_drag:
+            dnd.dnd_log("ark_drop", skipped=True, dispatched=self.drag_dispatched,
+                        has_pending=self.pending_ark_drag is not None)
+            return False
+        archive, paths, folder = self.pending_ark_drag
+        self.pending_ark_drag = None
+        if archive is not self.archive:
+            return False
+        self.drag_dispatched = True
+        dnd.dnd_log("ark_drop", dest_dir=dest_dir, count=len(paths), folder=folder)
+        self.extract_for_drop(dest_dir, paths, folder, archive)
+        return False
+
     def on_drag_end(self, _view, _context):
+        dnd.dnd_log("drag_end", dispatched=self.drag_dispatched, ark_queried=self.drag_ark_queried)
         self.drag_uris = None
+        self.drag_paths = None
+        self.drag_folder = ""
         self.drag_dispatched = False
+        self.drag_ark_queried = False
         self.clear_drag_gesture()
 
-    def move_extracted(self, src, dst, overwrite):
-        """Moves an extracted file or folder from staging into dst, honoring overwrite for conflicts."""
-        if not os.path.lexists(dst):
-            os.replace(src, dst)
-            return
-        if os.path.isdir(src) and not os.path.islink(src) and os.path.isdir(dst) and not os.path.islink(dst):
-            for name in os.listdir(src):
-                self.move_extracted(os.path.join(src, name), os.path.join(dst, name), overwrite)
-            return
-        if not overwrite:
-            return
-        if os.path.isdir(dst) and not os.path.islink(dst):
-            shutil.rmtree(dst)
-        else:
-            os.unlink(dst)
-        os.replace(src, dst)
-
-    def extract_for_drop(self, dest_dir, paths):
+    def extract_for_drop(self, dest_dir, paths, folder, archive):
         """Extracts dropped archive paths directly into dest_dir outside the drag grab."""
-        if self.closing or self.archive is None:
+        if self.closing or archive is None or self.archive is not archive:
             return False
-        selection = None if set(self.archive.entries).issubset(paths) else paths
-        if not self.unlock(selection):
+        started = time.monotonic()
+        dnd.dnd_log("extract_for_drop_start", dest_dir=dest_dir, count=len(paths), folder=folder)
+        selection = dnd.get_drag_selection(archive.entries, paths)
+        if not unlock(self, archive, selection):
             return False
-        prefix = self.folder + "/" if self.folder else ""
-        conflicts = [
-            entry.path for entry in self.archive.get_covered(selection)
-            if not entry.is_dir and os.path.lexists(os.path.join(dest_dir, entry.path[len(prefix):]))
-        ]
+        conflicts = dnd.get_drop_conflicts(archive, selection, dest_dir, folder)
         overwrite = True
         if conflicts:
             answer = ask_conflicts(self, len(conflicts))
             if answer is None:
                 return False
             overwrite = answer == "replace"
-        if not self.folder:
-            self.extract_task(dest_dir, selection, overwrite, lambda: None)
+        if not folder:
+            extract_task(
+                self, archive, dest_dir, selection, overwrite,
+                lambda ok: dnd.dnd_log("extract_for_drop_done", ok=ok,
+                                       elapsed_ms=round((time.monotonic() - started) * 1000.0, 1)),
+                lambda: not self.closing,
+            )
             return False
         try:
             stage = tempfile.mkdtemp(prefix=".unfold-tmp-", dir=dest_dir)
@@ -626,25 +631,41 @@ class UnfoldWindow(Gtk.ApplicationWindow):
             return False
 
         def on_done(ok):
+            errors = []
             try:
                 if ok and not self.closing:
                     for path in sorted(paths):
                         src = os.path.join(stage, path)
                         if os.path.lexists(src):
-                            self.move_extracted(src, os.path.join(dest_dir, os.path.basename(path)), overwrite)
+                            dnd.move_extracted(src, os.path.join(dest_dir, os.path.basename(path)), overwrite, errors)
             except OSError as error:
-                message(self, _("Could not extract"), str(error))
+                errors.append(str(error))
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
+            dnd.dnd_log("extract_for_drop_done", ok=ok, staged=True, errors=len(errors),
+                        elapsed_ms=round((time.monotonic() - started) * 1000.0, 1))
+            if errors and not self.closing:
+                message(self, _("Could not extract"), dnd.format_move_errors(errors))
 
-        extract_task(self, self.archive, stage, selection, True, on_done, lambda: not self.closing)
+        extract_task(self, archive, stage, selection, True, on_done, lambda: not self.closing)
         return False
 
     def extract_for_drag(self, paths):
         """Extracts selected archive paths into a staging folder and returns their file:// URIs."""
-        selection = None if set(self.archive.entries).issubset(paths) else paths
+        cache_key = (self.archive, frozenset(paths))
+        cached = self.uri_drag_cache.get(cache_key)
+        if cached is not None:
+            staging_dir, uris = cached
+            if all(os.path.lexists(os.path.join(staging_dir, path)) for path in paths):
+                dnd.dnd_log("extract_for_drag_cache_hit", count=len(uris))
+                self.drag_uris = uris
+                return uris
+            self.uri_drag_cache.pop(cache_key, None)
+
+        selection = dnd.get_drag_selection(self.archive.entries, paths)
         if not self.unlock(selection):
             return None
+        started = time.monotonic()
         staging_dir = tempfile.mkdtemp(prefix="unfold-dnd-")
         self.temp_dirs.append(staging_dir)
 
@@ -661,11 +682,11 @@ class UnfoldWindow(Gtk.ApplicationWindow):
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 self.drag_uris = []
             else:
-                self.drag_uris = [
-                    Gio.File.new_for_path(os.path.join(staging_dir, path)).get_uri()
-                    for path in sorted(paths)
-                    if os.path.lexists(os.path.join(staging_dir, path))
-                ]
+                self.drag_uris = dnd.paths_to_uris(staging_dir, paths)
+                if self.drag_uris:
+                    self.uri_drag_cache[cache_key] = (staging_dir, self.drag_uris)
+            dnd.dnd_log("extract_for_drag_done", ok=ok, uris=len(self.drag_uris),
+                        elapsed_ms=round((time.monotonic() - started) * 1000.0, 1))
             self.drag_extracting = False
             if loop.is_running():
                 loop.quit()
