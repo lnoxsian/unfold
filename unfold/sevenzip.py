@@ -7,10 +7,8 @@ from gettext import ngettext
 
 from unfold import _
 
-IGNORED_CHAINED_LINK_PREFIX = "ERROR: Dangerous link via another link was ignored : "
 MAX_ERROR_LINES = 100
 MAX_ERROR_LINE_LEN = 1000
-MAX_SYMLINK_HOPS = 40
 
 # (suffix, 7-Zip type, whether it can be protected by a password)
 FORMATS = [
@@ -79,133 +77,7 @@ def format_error_lines(lines):
     return "\n".join(shown)
 
 
-def _is_inside(base_real, path):
-    try:
-        return os.path.commonpath([base_real, path]) == base_real
-    except ValueError:
-        return False
-
-
-def _is_safe_rel_path(path):
-    if not path or "\x00" in path or "\ufffd" in path or os.path.isabs(path):
-        return False
-    return ".." not in path.split("/")
-
-
-def parse_ignored_link(line, known_entries):
-    """Parses a 7-Zip ignored chained-symlink error line into (rel_path, target), or None if ambiguous."""
-    if not line.startswith(IGNORED_CHAINED_LINK_PREFIX):
-        return None
-    rest = line[len(IGNORED_CHAINED_LINK_PREFIX):]
-    if " : " not in rest:
-        return None
-    if rest.count(" : ") == 1:
-        return tuple(rest.split(" : ", 1))
-    matches = []
-    pos = rest.find(" : ")
-    while pos != -1:
-        rel_path = rest[:pos]
-        target = rest[pos + 3:]
-        norm_rel = "/".join(part for part in rel_path.split("/") if part not in ("", "."))
-        if norm_rel in known_entries:
-            matches.append((rel_path, target))
-        pos = rest.find(" : ", pos + 1)
-    return matches[0] if len(matches) == 1 else None
-
-
-def _resolve_within_dest(dest_real, start_dir, target, pending_links, active, hops):
-    """Walks a relative symlink target component by component, rejecting escapes, cycles, and deep chains."""
-    if not target or "\x00" in target or "\ufffd" in target or os.path.isabs(target):
-        return False, None
-    cur_path = start_dir
-    for part in target.split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            cur_path = os.path.dirname(cur_path)
-            if not _is_inside(dest_real, cur_path):
-                return False, None
-            continue
-        cur_path = os.path.join(cur_path, part)
-        if not _is_inside(dest_real, cur_path):
-            return False, None
-        next_target = None
-        if cur_path in pending_links:
-            next_target = pending_links[cur_path][1]
-        elif os.path.islink(cur_path):
-            try:
-                next_target = os.readlink(cur_path)
-            except OSError:
-                return False, None
-        if next_target is not None:
-            if cur_path in active or hops[0] >= MAX_SYMLINK_HOPS:
-                return False, None
-            hops[0] += 1
-            active.add(cur_path)
-            ok, resolved = _resolve_within_dest(
-                dest_real, os.path.dirname(cur_path), next_target, pending_links, active, hops
-            )
-            active.discard(cur_path)
-            if not ok:
-                return False, None
-            cur_path = resolved
-    return True, cur_path
-
-
-def recreate_ignored_links(dest, ignored_lines, known_entries):
-    """Safely recreates chained relative symlinks refused by 7-Zip -snld if they stay strictly within dest.
-    Returns the original error lines for any links that could not be safely validated or created."""
-    dest_real = os.path.realpath(dest)
-    failed = []
-    pending = {}
-    ordered = []
-    for line in ignored_lines:
-        parsed = parse_ignored_link(line, known_entries)
-        if parsed is None:
-            failed.append(line)
-            continue
-        rel_path, target = parsed
-        if not _is_safe_rel_path(rel_path):
-            failed.append(line)
-            continue
-        link_path = os.path.normpath(os.path.join(dest_real, rel_path))
-        if not _is_inside(dest_real, link_path) or link_path == dest_real:
-            failed.append(line)
-            continue
-        pending[link_path] = (rel_path, target, line)
-        ordered.append(link_path)
-
-    for link_path in ordered:
-        rel_path, target, line = pending[link_path]
-        parent_real = os.path.realpath(os.path.dirname(link_path))
-        if not _is_inside(dest_real, parent_real) or not os.path.isdir(parent_real):
-            failed.append(line)
-            continue
-        ok, _resolved = _resolve_within_dest(
-            dest_real, parent_real, target, pending, {link_path}, [0]
-        )
-        if not ok:
-            failed.append(line)
-            continue
-        try:
-            if os.path.lexists(link_path):
-                if os.path.islink(link_path):
-                    if os.readlink(link_path) != target:
-                        failed.append(line)
-                    continue
-                if os.path.isfile(link_path) and os.path.getsize(link_path) == 0:
-                    os.unlink(link_path)
-                else:
-                    failed.append(line)
-                    continue
-            os.symlink(target, link_path)
-        except OSError:
-            failed.append(line)
-    return failed
-
-
-def run(args, cwd=None, password=None, protect=False, cancelled=None, progress=None, total=0, counter="wchar",
-        ignored_links=None):
+def run(args, cwd=None, password=None, protect=False, cancelled=None, progress=None, total=0, counter="wchar"):
     """Returns the output of 7-Zip. The password goes through its standard input, where ps can't see it:
     7-Zip asks for it when an archive needs it, and when -p, without a password, tells it to protect one.
     progress(fraction), from 0 to 1, is called while 7-Zip works. It is a guess: what 7-Zip has written
@@ -244,19 +116,7 @@ def run(args, cwd=None, password=None, protect=False, cancelled=None, progress=N
                       "For rar archives, install the 7zip-rar package."))
     if process.returncode >= 2 or (process.returncode == 1 and "ERROR" in output):
         lines = [line for line in output.splitlines() if "ERROR" in line or "Can not" in line or "Cannot" in line]
-        fallback_lines = [line for line in output.splitlines() if line.strip()][-3:]
-        if ignored_links is not None:
-            other_errors = []
-            for line in lines:
-                if line.startswith(IGNORED_CHAINED_LINK_PREFIX):
-                    ignored_links.append(line)
-                else:
-                    other_errors.append(line)
-            if not other_errors and ignored_links:
-                return output
-            lines = other_errors or fallback_lines
-        else:
-            lines = lines or fallback_lines
+        lines = lines or [line for line in output.splitlines() if line.strip()][-3:]
         raise Error(format_error_lines(lines))
     return output
 
@@ -364,25 +224,21 @@ class Archive:
                 if not entry.is_dir and os.path.lexists(os.path.join(dest, entry.path))]
 
     def extract(self, dest, selection=None, overwrite=True, cancelled=None, progress=None):
-        args = ["x", "-y", "-aoa" if overwrite else "-aos", "-snld", "-spd", "-scsUTF-8", "-o" + dest, self.source]
+        # -snld10 allows safe internal chained/hardlinked symlinks in 7-Zip 26.00
+        # while still blocking relative path-traversal escapes (unlike -snld20).
+        args = ["x", "-y", "-aoa" if overwrite else "-aos", "-snld10", "-spd", "-scsUTF-8", "-o" + dest, self.source]
         listing = None
         if selection is not None:
             handle, listing = tempfile.mkstemp(prefix="unfold-list-")
             with os.fdopen(handle, "w", encoding="utf-8") as stream:
                 stream.write("\n".join(sorted(selection)) + "\n")
             args.append("@" + listing)
-        ignored = []
         try:
             total = sum(entry.size for entry in self.get_covered(selection) if not entry.is_dir)
-            run(args, password=self.password, cancelled=cancelled, progress=progress, total=total,
-                ignored_links=ignored)
+            run(args, password=self.password, cancelled=cancelled, progress=progress, total=total)
         finally:
             if listing:
                 os.remove(listing)
-        if ignored:
-            failed = recreate_ignored_links(dest, ignored, self.entries)
-            if failed:
-                raise Error(format_error_lines(failed))
 
 
 def create(out, fmt, sources, password=None, cancelled=None, progress=None):
