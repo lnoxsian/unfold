@@ -223,15 +223,26 @@ class Archive:
         return [entry.path for entry in self.get_covered(selection)
                 if not entry.is_dir and os.path.lexists(os.path.join(dest, entry.path))]
 
+    def test_password(self, password, cancelled=None):
+        """Verifies password against the smallest encrypted file entry."""
+        encrypted_files = [entry for entry in self.entries.values() if entry.encrypted and not entry.is_dir]
+        if not encrypted_files:
+            return
+        target = min(encrypted_files, key=lambda entry: entry.size)
+        args = ["t", "-spd", "-scsUTF-8", self.source]
+        listing = write_selection_list([target.path])
+        args.append("@" + listing)
+        try:
+            run(args, password=password, cancelled=cancelled)
+        finally:
+            os.remove(listing)
+
     def extract(self, dest, selection=None, overwrite=True, cancelled=None, progress=None):
         # -snld10 allows safe internal chained/hardlinked symlinks in 7-Zip 26.00
         # while still blocking relative path-traversal escapes (unlike -snld20).
         args = ["x", "-y", "-aoa" if overwrite else "-aos", "-snld10", "-spd", "-scsUTF-8", "-o" + dest, self.source]
-        listing = None
-        if selection is not None:
-            handle, listing = tempfile.mkstemp(prefix="unfold-list-")
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write("\n".join(sorted(selection)) + "\n")
+        listing = write_selection_list(selection) if selection is not None else None
+        if listing:
             args.append("@" + listing)
         try:
             total = sum(entry.size for entry in self.get_covered(selection) if not entry.is_dir)
@@ -239,6 +250,14 @@ class Archive:
         finally:
             if listing:
                 os.remove(listing)
+
+
+def write_selection_list(selection):
+    """Writes sorted archive entry paths to a temp UTF-8 listfile for 7-Zip's @list syntax."""
+    handle, listing = tempfile.mkstemp(prefix="unfold-list-")
+    with os.fdopen(handle, "w", encoding="utf-8") as stream:
+        stream.write("\n".join(sorted(selection)) + "\n")
+    return listing
 
 
 def create(out, fmt, sources, password=None, cancelled=None, progress=None):

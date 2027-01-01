@@ -2,7 +2,10 @@
 import errno
 import itertools
 import os
+import shutil
+import stat
 import sys
+import tempfile
 import time
 
 import gi
@@ -22,6 +25,9 @@ except (ImportError, ValueError):
 from unfold import sevenzip
 
 TARGET_XDS, TARGET_URI_LIST, TARGET_ARK_SERVICE, TARGET_ARK_PATH = 0, 1, 2, 3
+
+MAX_DRAG_CACHE_ENTRIES = 3
+MAX_DRAG_CACHE_BYTES = 256 * 1024 * 1024
 
 XDS_MIME = "XdndDirectSave0"
 URI_LIST_MIME = "text/uri-list"
@@ -125,6 +131,68 @@ def move_extracted(src, dst, overwrite, errors=None):
             return
         raise error
     os.replace(src, dst)
+
+
+def copy_extracted(src, dst, overwrite, errors=None, cancelled=None):
+    """Copies an extracted file, symlink, or folder from staging into dst, honoring overwrite.
+    Refuses directory-vs-non-directory mismatches instead of recursively deleting existing folders."""
+    if cancelled and cancelled():
+        raise sevenzip.Cancelled()
+    src_is_dir = os.path.isdir(src) and not os.path.islink(src)
+    dst_exists = os.path.lexists(dst)
+    if dst_exists:
+        dst_is_dir = os.path.isdir(dst) and not os.path.islink(dst)
+        if not (src_is_dir and dst_is_dir):
+            if not overwrite:
+                return
+            if src_is_dir != dst_is_dir:
+                code = errno.EISDIR if dst_is_dir else errno.ENOTDIR
+                error = OSError(code, os.strerror(code), dst)
+                if errors is not None:
+                    errors.append(str(error))
+                    return
+                raise error
+    if src_is_dir:
+        if not dst_exists:
+            os.makedirs(dst, exist_ok=True)
+        for name in os.listdir(src):
+            copy_extracted(os.path.join(src, name), os.path.join(dst, name),
+                           overwrite, errors, cancelled)
+        return
+    if os.path.islink(src):
+        target = os.readlink(src)
+        if dst_exists:
+            os.unlink(dst)
+        os.symlink(target, dst)
+        return
+    if not dst_exists:
+        shutil.copy2(src, dst)
+        return
+    parent = os.path.dirname(dst) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".unfold-copy-", dir=parent)
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def get_staged_size(path):
+    """Returns total regular-file bytes under path without following symlinks."""
+    total = 0
+    for root, _dirs, names in os.walk(path, followlinks=False):
+        for name in names:
+            full = os.path.join(root, name)
+            try:
+                info = os.lstat(full)
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+            except OSError:
+                pass
+    return total
 
 
 def paths_to_uris(staging_dir, paths):
